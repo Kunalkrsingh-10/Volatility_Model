@@ -1,327 +1,3 @@
-# import logging
-# import sqlite3
-# import pandas as pd
-# import numpy as np
-# import datetime as dt
-# import math
-# from datetime import date
-# import dash
-# from dash import dcc, html, dash_table
-# from dash.dependencies import Input, Output
-# # utils & models
-# from utils.option_utils import black_scholes_iv
-# from models.heston_calibrator import HestonCalibrator
-# from models.sabr_calibrator import SABRCalibrator
-# from models.localvol_calibrator import LocalVolCalibrator
-# # ---------------------------
-# # Logging
-# # ---------------------------
-# logging.basicConfig(level=logging.DEBUG, format="%(asctime)s [%(levelname)s] %(message)s")
-# # ---------------------------
-# # Config
-# # ---------------------------
-# DB_PATH = "market_data_new.db"
-# CONTRACTS_PATH = "contracts1.csv"
-# PRICE_COL_CANDIDATES = ["ltp", "last_price", "close"]
-# RISK_FREE_RATE = 0.05
-# DIVIDEND_YIELD = 0.0
-# MIN_T_DAYS = 1
-# # ---------------------------
-# # Load contracts (static mapping)
-# # ---------------------------
-# try:
-#     contracts_df = pd.read_csv(CONTRACTS_PATH, dtype=str)
-#     contracts_df["token"] = pd.to_numeric(contracts_df["token"], errors="coerce").astype("Int64")
-#     contracts_df["strike"] = pd.to_numeric(contracts_df["strike"], errors="coerce")
-#     contracts_df["expiry"] = pd.to_datetime(contracts_df["expiry"], errors="coerce").dt.date
-#     contracts_df["option_type"] = contracts_df["option_type"].str.upper().str.strip()
-#     contracts_df = contracts_df[["token", "expiry", "strike", "option_type", "symbol"]]
-# except Exception as e:
-#     logging.exception("Cannot read or process contracts file")
-#     contracts_df = pd.DataFrame()
-# # ---------------------------
-# # Helper: read DB and merge with contracts
-# # ---------------------------
-# def load_market_data():
-#     try:
-#         conn = sqlite3.connect(DB_PATH)
-#         md = pd.read_sql("SELECT * FROM market_data", conn, parse_dates=["timestamp", "exc_timestamp"])
-#         conn.close()
-#     except Exception as e:
-#         logging.exception("Cannot open DB or read market_data")
-#         return pd.DataFrame(), None
-#     if md.empty:
-#         return pd.DataFrame(), None
-#     # normalize token
-#     try:
-#         if "token" not in md.columns:
-#             logging.error("market_data missing 'token' column")
-#             return pd.DataFrame(), None
-#         md["token"] = pd.to_numeric(md["token"], errors="coerce").astype("Int64")
-#     except Exception as e:
-#         logging.exception("Error normalizing token column")
-#         return pd.DataFrame(), None
-#     # choose price column
-#     price_col = None
-#     for c in PRICE_COL_CANDIDATES:
-#         if c in md.columns:
-#             price_col = c
-#             break
-#     if not price_col:
-#         logging.error("No valid price column found")
-#         return pd.DataFrame(), None
-#     # latest tick per token
-#     try:
-#         sort_by = "timestamp" if "timestamp" in md.columns else md.columns[0]
-#         md = md.sort_values(by=[sort_by])
-#         md_latest = md.groupby("token", dropna=False).last().reset_index()
-#     except Exception as e:
-#         logging.exception("Could not process latest tick")
-#         return pd.DataFrame(), None
-#     # merge with contracts
-#     try:
-#         df = md_latest.merge(contracts_df, on="token", how="inner")
-#     except Exception as e:
-#         logging.exception("Data merge error")
-#         return pd.DataFrame(), None
-#     if df.empty:
-#         return pd.DataFrame(), None
-#     try:
-#         df["price"] = pd.to_numeric(df[price_col], errors="coerce")
-#         df["volume"] = pd.to_numeric(df.get("volume", 0), errors="coerce").fillna(0).astype(int)
-#         df["oi"] = pd.to_numeric(df.get("oi", 0), errors="coerce").fillna(0).astype(int)
-#         df_opts = df[["token", "symbol", "expiry", "strike", "option_type", "price", "volume", "oi", "timestamp"]].copy()
-#         # detect spot price (from futures/index if available)
-#         spot_candidates = df_opts[(df_opts["strike"].isna()) & (df_opts["option_type"].isna())]
-#         spot_price = None
-#         if not spot_candidates.empty:
-#             spot_price = float(spot_candidates["price"].iloc[-1])
-#         else:
-#             # fallback: pick price in index range
-#             cand = df_opts[(df_opts["price"] >= 15000) & (df_opts["price"] <= 35000)]
-#             if not cand.empty:
-#                 spot_price = float(cand.sort_values("volume", ascending=False)["price"].iloc[0])
-#         return df_opts, spot_price
-#     except Exception as e:
-#         logging.exception("Error processing options dataframe")
-#         return pd.DataFrame(), None
-# # ---------------------------
-# # Dash app layout
-# # ---------------------------
-# app = dash.Dash(__name__)
-# app.title = "Live NIFTY Options IV Dashboard"
-# app.layout = html.Div([
-#     html.H2("Live NIFTY IV Smile Viewer", style={"textAlign": "center"}),
-#     html.Div([
-#         html.Div([
-#             html.Label("Expiry:"),
-#             dcc.Dropdown(id="expiry-dropdown", placeholder="Select expiry")
-#         ], style={"width": "30%", "display": "inline-block", "verticalAlign": "top"}),
-#         html.Div([
-#             html.Label("Model:"),
-#             dcc.Dropdown(
-#                 id="model-dropdown",
-#                 options=[
-#                     {"label": "Black–Scholes (market IV)", "value": "BSM"},
-#                     {"label": "SABR (calibrated to market IV)", "value": "SABR"},
-#                     {"label": "Heston (calibrated price → IV)", "value": "Heston"},
-#                     {"label": "Local Vol (from market IV surface)", "value": "LocalVol"},
-#                 ],
-#                 value="BSM",
-#                 clearable=False
-#             )
-#         ], style={"width": "30%", "display": "inline-block", "marginLeft": "20px"})
-#     ], style={"marginBottom": "12px"}),
-#     dcc.Interval(id="interval-component", interval=15 * 1000, n_intervals=0),
-#     dcc.Graph(id="iv-smile-chart", style={"height": "520px"}),
-#     html.H4("Option Chain (selected expiry)"),
-#     dash_table.DataTable(
-#         id="iv-table",
-#         columns=[
-#             {"name": "Strike", "id": "strike"},
-#             {"name": "Call Price", "id": "call_price"},
-#             {"name": "Call IV (market)", "id": "call_iv_market"},
-#             {"name": "Call IV (model)", "id": "call_iv_model"},
-#             {"name": "Put Price", "id": "put_price"},
-#             {"name": "Put IV (market)", "id": "put_iv_market"},
-#             {"name": "Put IV (model)", "id": "put_iv_model"},
-#             {"name": "Volume", "id": "volume"},
-#         ],
-#         page_size=25,
-#         style_cell={"textAlign": "center"},
-#         style_table={"overflowX": "auto"},
-#     ),
-#     html.Div(id="status", style={"marginTop": "8px", "color": "#444"})
-# ])
-# # ---------------------------
-# # Expiry dropdown
-# # ---------------------------
-# @app.callback(
-#     Output("expiry-dropdown", "options"),
-#     Output("expiry-dropdown", "value"),
-#     Input("interval-component", "n_intervals")
-# )
-# def update_expiries(_n):
-#     try:
-#         df_opts, _ = load_market_data()
-#         if df_opts.empty:
-#             return [], None
-#         exps = sorted(df_opts["expiry"].dropna().unique())
-#         options = [{"label": e.strftime("%d-%b-%Y"), "value": e.strftime("%Y-%m-%d")} for e in exps]
-#         value = options[0]["value"] if options else None
-#         return options, value
-#     except Exception as e:
-#         logging.exception("update_expiries failed")
-#         return [], None
-# # ---------------------------
-# # Main update: chart + table
-# # ---------------------------
-# @app.callback(
-#     Output("iv-smile-chart", "figure"),
-#     Output("iv-table", "data"),
-#     Output("status", "children"),
-#     Input("expiry-dropdown", "value"),
-#     Input("model-dropdown", "value"),
-#     Input("interval-component", "n_intervals"),
-# )
-# def update_iv(selected_expiry_iso, model_name, _n):
-#     try:
-#         df_opts, spot = load_market_data()
-#         if df_opts.empty:
-#             return {"data": [], "layout": {"title": "No market data"}}, [], "No market data in DB"
-#         if selected_expiry_iso is None:
-#             return {"data": [], "layout": {"title": "Select an expiry"}}, [], "No expiry selected"
-#         selected_expiry = pd.to_datetime(selected_expiry_iso).date()
-#         df = df_opts[df_opts["expiry"] == selected_expiry].copy()
-#         if df.empty:
-#             return {"data": [], "layout": {"title": f"No data for {selected_expiry_iso}"}}, [], f"No data for {selected_expiry_iso}"
-#         pivot = df.pivot_table(index="strike", columns="option_type", values="price", aggfunc="last")
-#         strikes = sorted([int(s) for s in pivot.index.tolist()])
-#         today = dt.date.today()
-#         days_to_exp = max((selected_expiry - today).days, MIN_T_DAYS)
-#         T = days_to_exp / 365.0
-#         call_iv_market, put_iv_market = {}, {}
-#         call_price_map, put_price_map, vol_map = {}, {}, {}
-#         for K in strikes:
-#             try:
-#                 call_price = float(pivot.loc[K]["CE"]) if ("CE" in pivot.columns and not pd.isna(pivot.loc[K]["CE"])) else np.nan
-#             except Exception:
-#                 call_price = np.nan
-#             try:
-#                 put_price = float(pivot.loc[K]["PE"]) if ("PE" in pivot.columns and not pd.isna(pivot.loc[K]["PE"])) else np.nan
-#             except Exception:
-#                 put_price = np.nan
-#             call_price_map[K], put_price_map[K] = call_price, put_price
-#             ivc, ivp = np.nan, np.nan
-#             if spot and not math.isnan(spot):
-#                 if not pd.isna(call_price) and call_price > 0:
-#                     try:
-#                         ivc = black_scholes_iv(spot, K, T, call_price, r=RISK_FREE_RATE, q=DIVIDEND_YIELD, option_type="call")
-#                     except Exception as e:
-#                         ivc = np.nan
-#                 if not pd.isna(put_price) and put_price > 0:
-#                     try:
-#                         ivp = black_scholes_iv(spot, K, T, put_price, r=RISK_FREE_RATE, q=DIVIDEND_YIELD, option_type="put")
-#                     except Exception as e:
-#                         ivp = np.nan
-#             call_iv_market[K], put_iv_market[K] = ivc, ivp
-#             try:
-#                 vol_ce = int(df[(df["strike"]==K) & (df["option_type"]=="CE")]["volume"].sum())
-#             except Exception:
-#                 vol_ce = 0
-#             try:
-#                 vol_pe = int(df[(df["strike"]==K) & (df["option_type"]=="PE")]["volume"].sum())
-#             except Exception:
-#                 vol_pe = 0
-#             vol_map[K] = vol_ce + vol_pe
-#         # Model calibration (same as before)
-#         model_call_iv = call_iv_market.copy()
-#         model_put_iv = put_iv_market.copy()
-#         if model_name == "SABR":
-#             iv_rows = [(K, float(np.nanmean([v for v in (call_iv_market[K], put_iv_market[K]) if not pd.isna(v)])))
-#                        for K in strikes if not pd.isna(call_iv_market[K]) or not pd.isna(put_iv_market[K])]
-#             if len(iv_rows) >= 3:
-#                 market_iv_df = pd.DataFrame(iv_rows, columns=["strike", "iv"])
-#                 sabr = SABRCalibrator(beta=0.5)
-#                 forward = spot * math.exp((RISK_FREE_RATE - DIVIDEND_YIELD) * T) if spot else None
-#                 try:
-#                     sabr.calibrate(market_iv_df, forward)
-#                     model_iv_array = sabr.model_iv(strikes, forward, T)
-#                     for i, K in enumerate(strikes):
-#                         model_call_iv[K] = model_put_iv[K] = float(model_iv_array[i])
-#                 except Exception as e:
-#                     logging.warning("SABR calibration failed: %s", e)
-#         elif model_name == "Heston":
-#             call_rows = df[df["option_type"]=="CE"].copy()
-#             if not call_rows.empty:
-#                 cal_df = call_rows.rename(columns={"price":"close"}).copy()
-#                 cal_df["date"] = pd.Timestamp.now()
-#                 try:
-#                     hc = HestonCalibrator()
-#                     res = hc.calibrate(cal_df[["expiry","date","strike","close"]], spot)
-#                     params = res.get(list(res.keys())[0]) if isinstance(res, dict) and res else (2.0,0.05,0.2,-0.5,0.04)
-#                     for K in strikes:
-#                         try:
-#                             price_call_model = hc.heston_price(spot, K, T, *params)
-#                             price_put_model = hc.heston_price(spot, K, T, *params)
-#                             model_call_iv[K] = black_scholes_iv(spot, K, T, price_call_model, r=RISK_FREE_RATE, q=DIVIDEND_YIELD, option_type="call")
-#                             model_put_iv[K] = black_scholes_iv(spot, K, T, price_put_model, r=RISK_FREE_RATE, q=DIVIDEND_YIELD, option_type="put")
-#                         except Exception:
-#                             pass
-#                 except Exception as e:
-#                     logging.warning("Heston calibration failed: %s", e)
-#         elif model_name == "LocalVol":
-#             iv_rows = [{"expiry": selected_expiry, "strike": K, "iv": float(np.nanmean([v for v in (call_iv_market[K], put_iv_market[K]) if not pd.isna(v)]))}
-#                        for K in strikes if not (pd.isna(call_iv_market[K]) and pd.isna(put_iv_market[K]))]
-#             if len(iv_rows) >= 3:
-#                 try:
-#                     lv = LocalVolCalibrator(r=RISK_FREE_RATE, q=DIVIDEND_YIELD)
-#                     df_lv = pd.DataFrame(iv_rows)
-#                     lv.build_surface(df_lv, spot)
-#                     model_iv_arr = lv.model_iv_for_strikes(strikes, selected_expiry, spot)
-#                     for i, K in enumerate(strikes):
-#                         model_call_iv[K] = model_put_iv[K] = float(model_iv_arr[i])
-#                 except Exception as e:
-#                     logging.exception("LocalVol build error: %s", e)
-#         # Build table
-#         table = [{
-#             "strike": int(K),
-#             "call_price": None if pd.isna(call_price_map[K]) else round(call_price_map[K],2),
-#             "call_iv_market": None if pd.isna(call_iv_market[K]) else round(call_iv_market[K],4),
-#             "call_iv_model": None if pd.isna(model_call_iv[K]) else round(model_call_iv[K],4),
-#             "put_price": None if pd.isna(put_price_map[K]) else round(put_price_map[K],2),
-#             "put_iv_market": None if pd.isna(put_iv_market[K]) else round(put_iv_market[K],4),
-#             "put_iv_model": None if pd.isna(model_put_iv[K]) else round(model_put_iv[K],4),
-#             "volume": int(vol_map.get(K,0))
-#         } for K in strikes]
-#         fig = {
-#             "data": [
-#                 {"x": [r["strike"] for r in table], "y": [r["call_iv_model"] for r in table], "type": "scatter", "mode":"lines+markers", "name":"Call (model)", "line": {"color":"blue"}},
-#                 {"x": [r["strike"] for r in table], "y": [r["put_iv_model"] for r in table], "type": "scatter", "mode":"lines+markers", "name":"Put (model)", "line": {"color":"green"}},
-#                 {"x": [r["strike"] for r in table], "y": [r["call_iv_market"] for r in table], "type":"scatter", "mode":"markers", "name":"Call (market)", "marker":{"color":"blue","symbol":"circle-open"}},
-#                 {"x": [r["strike"] for r in table], "y": [r["put_iv_market"] for r in table], "type":"scatter", "mode":"markers", "name":"Put (market)", "marker":{"color":"green","symbol":"square-open"}}
-#             ],
-#             "layout": {
-#                 "title": f"IV Smile ({model_name}) — Expiry {selected_expiry.strftime('%d-%b-%Y')} | Spot: {spot if spot else 'N/A'}",
-#                 "xaxis": {"title":"Strike"},
-#                 "yaxis": {"title":"Implied Vol"},
-#                 "hovermode": "closest",
-#                 "template": "plotly_white",
-#                 "height": 520
-#             }
-#         }
-#         status = f"{len(table)} strikes | Spot: {spot if spot else 'N/A'} | DTE: {days_to_exp} days"
-#         return fig, table, status
-#     except Exception as e:
-#         logging.exception("update_iv failed")
-#         return {"data": [], "layout": {"title": "Error"}}, [], f"Error: {str(e)}"
-# # ---------------------------
-# # Run
-# # ---------------------------
-# if __name__ == "__main__":
-#     logging.info("Starting IV dashboard on http://0.0.0.0:8051")
-#     app.run(host="0.0.0.0", port=8051, debug=True)
-
 
 import logging
 import sqlite3
@@ -332,151 +8,144 @@ import math
 from datetime import date
 import dash
 from dash import dcc, html, dash_table
-from dash.dependencies import Input, Output
-# utils & models
-from utils.option_utils import black_scholes_iv
+from dash.dependencies import Input, Output, State
+from utils.option_utils import black_scholes_iv, bs_price
 from models.heston_calibrator import HestonCalibrator
 from models.sabr_calibrator import SABRCalibrator
 from models.localvol_calibrator import LocalVolCalibrator
 
-# ---------------------------
-# Logging
-# ---------------------------
-logging.basicConfig(level=logging.DEBUG, format="%(asctime)s [%(levelname)s] %(message)s")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
-# ---------------------------
-# Config
-# ---------------------------
 DB_PATH = "market_data_new.db"
 CONTRACTS_PATH = "contracts1.csv"
 PRICE_COL_CANDIDATES = ["ltp", "last_price", "close"]
+BID_COL_CANDIDATES = ["bid", "bp1", "buy_price"]
+ASK_COL_CANDIDATES = ["ask", "ap1", "sell_price"]
 RISK_FREE_RATE = 0.05
 DIVIDEND_YIELD = 0.0
 MIN_T_DAYS = 1
+RECALIBRATION_INTERVAL = 10  # minutes
 
-# ---------------------------
-# Load contracts (static mapping)
-# ---------------------------
-try:
-    contracts_df = pd.read_csv(CONTRACTS_PATH, dtype=str)
-    contracts_df["token"] = pd.to_numeric(contracts_df["token"], errors="coerce").astype("Int64")
-    contracts_df["strike"] = pd.to_numeric(contracts_df["strike"], errors="coerce")
-    contracts_df["expiry"] = pd.to_datetime(contracts_df["expiry"], errors="coerce").dt.date
-    contracts_df["option_type"] = contracts_df["option_type"].str.upper().str.strip()
-    contracts_df = contracts_df[["token", "expiry", "strike", "option_type", "symbol"]]
-except Exception as e:
-    logging.exception("Cannot read or process contracts file")
-    contracts_df = pd.DataFrame()
+def load_contracts():
+    try:
+        contracts_df = pd.read_csv(CONTRACTS_PATH, dtype=str)
+        contracts_df['token'] = pd.to_numeric(contracts_df['token'], errors='coerce').astype('Int64')
+        contracts_df['strike'] = pd.to_numeric(contracts_df['strike'], errors='coerce')
+        contracts_df['expiry'] = pd.to_datetime(contracts_df['expiry'], errors='coerce').dt.date
+        contracts_df['option_type'] = contracts_df['option_type'].str.upper().str.strip()
+        contracts_df = contracts_df[['token', 'expiry', 'strike', 'option_type', 'symbol']]
+        logging.info(f"Contracts loaded: {len(contracts_df)} rows")
+        return contracts_df
+    except Exception as e:
+        logging.error(f"Error loading contracts: {e}")
+        return pd.DataFrame()
 
-# ---------------------------
-# Helper: read DB and merge with contracts
-# ---------------------------
+contracts_df = load_contracts()
+
+def get_mid_price(row, bid_cols, ask_cols, price_col):
+    bid, ask = None, None
+    for c in bid_cols:
+        if c in row and pd.notna(row[c]) and row[c] > 0:
+            bid = float(row[c])
+            break
+    for c in ask_cols:
+        if c in row and pd.notna(row[c]) and row[c] > 0:
+            ask = float(row[c])
+            break
+    if bid is not None and ask is not None:
+        return (bid + ask) / 2.0, 'mid'
+    if price_col in row and pd.notna(row[price_col]):
+        return float(row[price_col]), 'ltp'
+    return None, 'none'
+
+def extract_synthetic_spot(df_opts, selected_expiry):
+    try:
+        df_expiry = df_opts[df_opts['expiry'] == selected_expiry].copy()
+        if df_expiry.empty:
+            return None
+        pivot = df_expiry.pivot_table(index='strike', columns='option_type', values='price', aggfunc='last')
+        if 'CE' not in pivot.columns or 'PE' not in pivot.columns:
+            return None
+        valid_strikes = pivot[(pivot['CE'].notna()) & (pivot['PE'].notna())].index
+        spots = []
+        for strike in valid_strikes:
+            call_p = pivot.loc[strike, 'CE']
+            put_p = pivot.loc[strike, 'PE']
+            spots.append(call_p - put_p + strike)
+        return np.median(spots)
+    except Exception as e:
+        logging.error(f"extract_synthetic_spot error: {e}")
+        return None
+
 def load_market_data():
     try:
         conn = sqlite3.connect(DB_PATH)
-        md = pd.read_sql("SELECT * FROM market_data", conn, parse_dates=["timestamp", "exc_timestamp"])
+        md = pd.read_sql("SELECT * FROM market_data", conn, parse_dates=['timestamp', 'exc_timestamp'])
         conn.close()
-    except Exception as e:
-        logging.exception("Cannot open DB or read market_data")
-        return pd.DataFrame(), None
-    if md.empty:
-        return pd.DataFrame(), None
-    # normalize token
-    try:
-        if "token" not in md.columns:
-            logging.error("market_data missing 'token' column")
-            return pd.DataFrame(), None
-        md["token"] = pd.to_numeric(md["token"], errors="coerce").astype("Int64")
-    except Exception as e:
-        logging.exception("Error normalizing token column")
-        return pd.DataFrame(), None
-    # choose price column
-    price_col = None
-    for c in PRICE_COL_CANDIDATES:
-        if c in md.columns:
-            price_col = c
-            break
-    if not price_col:
-        logging.error("No valid price column found")
-        return pd.DataFrame(), None
-    # latest tick per token
-    try:
-        sort_by = "timestamp" if "timestamp" in md.columns else md.columns[0]
-        md = md.sort_values(by=[sort_by])
-        md_latest = md.groupby("token", dropna=False).last().reset_index()
-    except Exception as e:
-        logging.exception("Could not process latest tick")
-        return pd.DataFrame(), None
-    # merge with contracts
-    try:
-        df = md_latest.merge(contracts_df, on="token", how="inner")
-    except Exception as e:
-        logging.exception("Data merge error")
-        return pd.DataFrame(), None
-    if df.empty:
-        return pd.DataFrame(), None
-    try:
-        df["price"] = pd.to_numeric(df[price_col], errors="coerce")
+        md['token'] = pd.to_numeric(md['token'], errors='coerce').astype('Int64')
+
+        md_latest = md.sort_values('timestamp').groupby('token').last().reset_index()
+        df = md_latest.merge(contracts_df, on='token', how='inner')
+
+        price_col = next((c for c in PRICE_COL_CANDIDATES if c in df.columns), None)
+        bid_cols = [c for c in BID_COL_CANDIDATES if c in df.columns]
+        ask_cols = [c for c in ASK_COL_CANDIDATES if c in df.columns]
+
+        df['price'] = 0.0
+        df['price_quality'] = 'none'
+        for idx, row in df.iterrows():
+            mid_price, qual = get_mid_price(row, bid_cols, ask_cols, price_col)
+            if mid_price is not None:
+                df.at[idx, 'price'] = mid_price
+                df.at[idx, 'price_quality'] = qual
+
         df["volume"] = pd.to_numeric(df.get("volume", 0), errors="coerce").fillna(0).astype(int)
         df["oi"] = pd.to_numeric(df.get("oi", 0), errors="coerce").fillna(0).astype(int)
-        df_opts = df[["token", "symbol", "expiry", "strike", "option_type", "price", "volume", "oi", "timestamp"]].copy()
-        # detect spot price (from futures/index if available)
-        spot_candidates = df_opts[(df_opts["strike"].isna()) & (df_opts["option_type"].isna())]
+
+        df_opts = df[df['price_quality'] != 'none'].copy()
+
         spot_price = None
-        if not spot_candidates.empty:
-            spot_price = float(spot_candidates["price"].iloc[-1])
-        else:
-            # fallback: pick price in index range
-            cand = df_opts[(df_opts["price"] >= 15000) & (df_opts["price"] <= 35000)]
-            if not cand.empty:
-                spot_price = float(cand.sort_values("volume", ascending=False)["price"].iloc[0])
+        if not df_opts.empty:
+            expiries = df_opts['expiry'].dropna().unique()
+            if expiries.size > 0:
+                nearest_exp = min(expiries)
+                spot_price = extract_synthetic_spot(df_opts, nearest_exp)
+
+        if spot_price is None and not df_opts.empty:
+            strikes = df_opts['strike'].dropna().unique()
+            if strikes.size > 0:
+                spot_price = np.median(strikes)
+                logging.info(f"Estimated spot from strikes: {spot_price}")
+
+        logging.info(f"Market data loaded: {len(df_opts)} options, spot={spot_price}")
         return df_opts, spot_price
     except Exception as e:
-        logging.exception("Error processing options dataframe")
+        logging.error(f"Error loading market data: {e}", exc_info=True)
         return pd.DataFrame(), None
 
-# ---------------------------
-# Synthetic spot calculation & ATM strike selection
-# ---------------------------
-def calculate_synthetic_spot_and_atm(df_opts, selected_expiry):
-    df_expiry = df_opts[df_opts["expiry"] == selected_expiry].copy()
-    if df_expiry.empty:
-        return None, None
+# Cache model instances
+model_cache = {
+    'heston': HestonCalibrator(r=RISK_FREE_RATE, dividend=DIVIDEND_YIELD),
+    'sabr': SABRCalibrator(beta=0.5),
+    'localvol': LocalVolCalibrator(r=RISK_FREE_RATE, q=DIVIDEND_YIELD),
+}
 
-    pivot = df_expiry.pivot_table(index="strike", columns="option_type", values="price", aggfunc="last")
-    if pivot.empty:
-        return None, None
-
-    synthetic_spots = []
-    for strike in pivot.index:
-        call_price = pivot.at[strike, "CE"] if "CE" in pivot.columns and not pd.isna(pivot.at[strike, "CE"]) else None
-        put_price = pivot.at[strike, "PE"] if "PE" in pivot.columns and not pd.isna(pivot.at[strike, "PE"]) else None
-        if call_price is None or put_price is None:
-            continue
-        synthetic_spot = call_price - put_price + strike
-        price_diff = abs(call_price - put_price)
-        synthetic_spots.append((strike, synthetic_spot, price_diff))
-
-    if not synthetic_spots:
-        return None, None
-
-    best = min(synthetic_spots, key=lambda x: x[2])  # minimize price diff
-    atm_strike = best[0]
-    synthetic_spot = best[1]
-    return synthetic_spot, atm_strike
-
-# ---------------------------
-# Dash app layout
-# ---------------------------
 app = dash.Dash(__name__)
 app.title = "Live NIFTY Options IV Dashboard"
 app.layout = html.Div([
-    html.H2("Live NIFTY IV Smile Viewer", style={"textAlign": "center"}),
+    html.H2("Live NIFTY IV Dashboard", style={"textAlign": "center"}),
     html.Div([
+        html.Div([
+            html.Label("View Mode:"),
+            dcc.Tabs(id="view-tabs", value="live", children=[
+                dcc.Tab(label="Live IV", value="live"),
+                dcc.Tab(label="Forward IV", value="forward")
+            ])
+        ], style={"width": "15%", "display": "inline-block"}),
         html.Div([
             html.Label("Expiry:"),
             dcc.Dropdown(id="expiry-dropdown", placeholder="Select expiry")
-        ], style={"width": "30%", "display": "inline-block", "verticalAlign": "top"}),
+        ], style={"width": "20%", "display": "inline-block", "marginLeft": "10px"}),
         html.Div([
             html.Label("Model:"),
             dcc.Dropdown(
@@ -490,36 +159,84 @@ app.layout = html.Div([
                 value="BSM",
                 clearable=False
             )
-        ], style={"width": "30%", "display": "inline-block", "marginLeft": "20px"})
+        ], style={"width": "25%", "display": "inline-block", "marginLeft": "10px"}),
+        html.Div([
+            html.Label("Forward Minutes:", id="forward-label"),
+            html.Div([
+                dcc.Input(
+                    id="forward-minutes",
+                    type="number",
+                    value=60,
+                    min=1,
+                    max=375,
+                    step=1,
+                    style={"width": "70px"}
+                ),
+                html.Button("Calculate", id="forward-submit", style={"marginLeft": "5px"})
+            ])
+        ], style={"width": "20%", "display": "inline-block", "marginLeft": "10px"})
     ], style={"marginBottom": "12px"}),
-    dcc.Interval(id="interval-component", interval=15 * 1000, n_intervals=0),
+    dcc.Store(id="forward-trigger", data=0),
+    dcc.Interval(id="interval-component", interval=60*1000, n_intervals=0),
     dcc.Graph(id="iv-smile-chart", style={"height": "520px"}),
     html.H4("Option Chain (selected expiry)"),
     dash_table.DataTable(
         id="iv-table",
         columns=[
-            {"name": "Strike", "id": "strike"},
-            {"name": "Call Price", "id": "call_price"},
-            {"name": "Call IV (market)", "id": "call_iv_market"},
-            {"name": "Call IV (model)", "id": "call_iv_model"},
-            {"name": "Put Price", "id": "put_price"},
-            {"name": "Put IV (market)", "id": "put_iv_market"},
-            {"name": "Put IV (model)", "id": "put_iv_model"},
-            {"name": "Volume", "id": "volume"},
+            {"name": "Strike", "id": "strike", "type": "numeric"},
+            {"name": "Call Price", "id": "call_price", "type": "numeric", "format": {"specifier": ".2f"}},
+            {"name": "Call IV (BSM)", "id": "call_iv_bsm", "type": "numeric", "format": {"specifier": ".4f"}},
+            {"name": "Call IV (Model)", "id": "call_iv_model", "type": "numeric", "format": {"specifier": ".4f"}},
+            {"name": "Put Price", "id": "put_price", "type": "numeric", "format": {"specifier": ".2f"}},
+            {"name": "Put IV (BSM)", "id": "put_iv_bsm", "type": "numeric", "format": {"specifier": ".4f"}},
+            {"name": "Put IV (Model)", "id": "put_iv_model", "type": "numeric", "format": {"specifier": ".4f"}},
+            {"name": "Volume", "id": "volume", "type": "numeric"},
+            {"name": "Quality", "id": "price_quality"}
         ],
         page_size=25,
         style_cell={"textAlign": "center"},
         style_table={"overflowX": "auto"},
+        style_data_conditional=[
+            {'if': {'filter_query': '{price_quality} contains "mid"'},
+             'backgroundColor': '#d4edda'},
+            {'if': {'filter_query': '{price_quality} contains "ltp"'},
+             'backgroundColor': '#fff3cd'}
+        ]
     ),
     html.Div(id="status", style={"marginTop": "8px", "color": "#444"})
 ])
 
-# ---------------------------
-# Expiry dropdown update
-# ---------------------------
 @app.callback(
-    Output("expiry-dropdown", "options"),
-    Output("expiry-dropdown", "value"),
+    Output("forward-trigger", "data"),
+    Input("forward-submit", "n_clicks"),
+    prevent_initial_call=True
+)
+def trigger_forward_calculation(n_clicks):
+    if n_clicks:
+        return n_clicks
+    return 0
+
+# @app.callback(
+#     [Output("expiry-dropdown", "options"),
+#      Output("expiry-dropdown", "value")],
+#     Input("interval-component", "n_intervals")
+# )
+# def update_expiries(_n):
+#     try:
+#         df_opts, _ = load_market_data()
+#         if df_opts.empty:
+#             return [], None
+#         expiries = df_opts["expiry"].dropna().unique()
+#         expiries = sorted(expiries)
+#         options = [{"label": e.strftime("%d-%b-%Y"), "value": e.strftime("%Y-%m-%d")} for e in expiries]
+#         value = options[0]["value"] if options else None
+#         return options, value
+#     except Exception as e:
+#         logging.error(f"Error updating expiries: {e}")
+#         return [], None
+@app.callback(
+    [Output("expiry-dropdown", "options"),
+     Output("expiry-dropdown", "value")],
     Input("interval-component", "n_intervals")
 )
 def update_expiries(_n):
@@ -527,174 +244,230 @@ def update_expiries(_n):
         df_opts, _ = load_market_data()
         if df_opts.empty:
             return [], None
-        exps = sorted(df_opts["expiry"].dropna().unique())
-        options = [{"label": e.strftime("%d-%b-%Y"), "value": e.strftime("%Y-%m-%d")} for e in exps]
+        expiries = df_opts["expiry"].dropna().unique()
+        expiries = sorted([e for e in expiries if e > date.today()])
+        options = [{"label": e.strftime("%d-%b-%Y"), "value": e.strftime("%Y-%m-%d")} for e in expiries]
         value = options[0]["value"] if options else None
         return options, value
     except Exception as e:
-        logging.exception("update_expiries failed")
+        logging.error(f"Error updating expiries: {e}")
         return [], None
-
-# ---------------------------
-# Main IV update
-# ---------------------------
 @app.callback(
-    Output("iv-smile-chart", "figure"),
-    Output("iv-table", "data"),
-    Output("status", "children"),
-    Input("expiry-dropdown", "value"),
-    Input("model-dropdown", "value"),
-    Input("interval-component", "n_intervals"),
+    [Output("iv-smile-chart", "figure"),
+     Output("iv-table", "data"),
+     Output("status", "children")],
+    [Input("expiry-dropdown", "value"),
+     Input("model-dropdown", "value"),
+     Input("view-tabs", "value"),
+     Input("forward-trigger", "data")],
+    [State("forward-minutes", "value"),
+     State("interval-component", "n_intervals")]
 )
-def update_iv(selected_expiry_iso, model_name, _n):
+def update_iv(selected_expiry_iso, model_name, view_mode, forward_trigger, forward_minutes, _n):
     try:
         df_opts, spot = load_market_data()
         if df_opts.empty:
             return {"data": [], "layout": {"title": "No market data"}}, [], "No market data in DB"
+
         if selected_expiry_iso is None:
             return {"data": [], "layout": {"title": "Select an expiry"}}, [], "No expiry selected"
+
         selected_expiry = pd.to_datetime(selected_expiry_iso).date()
         df = df_opts[df_opts["expiry"] == selected_expiry].copy()
         if df.empty:
             return {"data": [], "layout": {"title": f"No data for {selected_expiry_iso}"}}, [], f"No data for {selected_expiry_iso}"
 
-        # If spot missing or NaN, compute synthetic spot and ATM
         if spot is None or math.isnan(spot):
-            synthetic_spot, atm_strike = calculate_synthetic_spot_and_atm(df_opts, selected_expiry)
-            if synthetic_spot:
-                spot = synthetic_spot
-            else:
-                spot = None
+            spot = extract_synthetic_spot(df_opts, selected_expiry)
+            if spot is None:
+                strikes = df['strike'].dropna().unique()
+                if len(strikes) > 0:
+                    spot = np.median(strikes)
+
+        if spot is None:
+            return {"data": [], "layout": {"title": "Cannot determine spot price"}}, [], "Cannot determine spot price"
 
         pivot = df.pivot_table(index="strike", columns="option_type", values="price", aggfunc="last")
-        strikes = sorted([int(s) for s in pivot.index.tolist()])
-        today = dt.date.today()
+        strikes = sorted([float(s) for s in pivot.index.tolist()])
+        today = date.today()
         days_to_exp = max((selected_expiry - today).days, MIN_T_DAYS)
         T = days_to_exp / 365.0
 
-        call_iv_market, put_iv_market = {}, {}
-        call_price_map, put_price_map, vol_map = {}, {}, {}
-        for K in strikes:
-            try:
-                call_price = float(pivot.loc[K]["CE"]) if ("CE" in pivot.columns and not pd.isna(pivot.loc[K]["CE"])) else np.nan
-            except Exception:
-                call_price = np.nan
-            try:
-                put_price = float(pivot.loc[K]["PE"]) if ("PE" in pivot.columns and not pd.isna(pivot.loc[K]["PE"])) else np.nan
-            except Exception:
-                put_price = np.nan
-            call_price_map[K], put_price_map[K] = call_price, put_price
+        call_iv_bsm, put_iv_bsm = {}, {}
+        call_iv_model, put_iv_model = {}, {}
+        call_price_map, put_price_map, vol_map, quality_map = {}, {}, {}, {}
 
-            ivc, ivp = np.nan, np.nan
-            if spot and not math.isnan(spot):
-                if not pd.isna(call_price) and call_price > 0:
-                    try:
-                        ivc = black_scholes_iv(spot, K, T, call_price, r=RISK_FREE_RATE, q=DIVIDEND_YIELD, option_type="call")
-                    except Exception:
-                        ivc = np.nan
-                if not pd.isna(put_price) and put_price > 0:
-                    try:
-                        ivp = black_scholes_iv(spot, K, T, put_price, r=RISK_FREE_RATE, q=DIVIDEND_YIELD, option_type="put")
-                    except Exception:
-                        ivp = np.nan
-            call_iv_market[K], put_iv_market[K] = ivc, ivp
-            try:
-                vol_ce = int(df[(df["strike"]==K) & (df["option_type"]=="CE")]["volume"].sum())
-            except Exception:
-                vol_ce = 0
-            try:
-                vol_pe = int(df[(df["strike"]==K) & (df["option_type"]=="PE")]["volume"].sum())
-            except Exception:
-                vol_pe = 0
+        # Calculate BSM IVs
+        for K in strikes:
+            call_price = float(pivot.loc[K]["CE"]) if ("CE" in pivot.columns and not pd.isna(pivot.loc[K]["CE"])) else np.nan
+            put_price = float(pivot.loc[K]["PE"]) if ("PE" in pivot.columns and not pd.isna(pivot.loc[K]["PE"])) else np.nan
+            call_price_map[K] = call_price
+            put_price_map[K] = put_price
+
+            call_rows = df[(df["strike"] == K) & (df["option_type"] == "CE")]
+            put_rows = df[(df["strike"] == K) & (df["option_type"] == "PE")]
+            call_quality = call_rows["price_quality"].iloc[0] if len(call_rows) > 0 else 'none'
+            put_quality = put_rows["price_quality"].iloc[0] if len(put_rows) > 0 else 'none'
+            quality_map[K] = f"C:{call_quality}/P:{put_quality}"
+
+            if not pd.isna(call_price) and call_price > 0:
+                call_iv = black_scholes_iv(spot, K, T, call_price, RISK_FREE_RATE, DIVIDEND_YIELD, "call")
+                if not np.isnan(call_iv) and 0.01 < call_iv < 3.0:
+                    call_iv_bsm[K] = call_iv
+            if not pd.isna(put_price) and put_price > 0:
+                put_iv = black_scholes_iv(spot, K, T, put_price, RISK_FREE_RATE, DIVIDEND_YIELD, "put")
+                if not np.isnan(put_iv) and 0.01 < put_iv < 3.0:
+                    put_iv_bsm[K] = put_iv
+
+            vol_ce = int(call_rows["volume"].sum()) if len(call_rows) > 0 else 0
+            vol_pe = int(put_rows["volume"].sum()) if len(put_rows) > 0 else 0
             vol_map[K] = vol_ce + vol_pe
 
-        # Model calibration
-        model_call_iv = call_iv_market.copy()
-        model_put_iv = put_iv_market.copy()
-        if model_name == "SABR":
-            iv_rows = [(K, float(np.nanmean([v for v in (call_iv_market[K], put_iv_market[K]) if not pd.isna(v)])))
-                      for K in strikes if not pd.isna(call_iv_market[K]) or not pd.isna(put_iv_market[K])]
-            if len(iv_rows) >= 3:
-                market_iv_df = pd.DataFrame(iv_rows, columns=["strike", "iv"])
-                sabr = SABRCalibrator(beta=0.5)
-                forward = spot * math.exp((RISK_FREE_RATE - DIVIDEND_YIELD) * T) if spot else None
+        # Select model IVs
+        if model_name == "BSM":
+            call_iv_model = call_iv_bsm.copy()
+            put_iv_model = put_iv_bsm.copy()
+
+        elif model_name == "SABR":
+            valid_iv_data = []
+            for K in strikes:
+                if K in call_iv_bsm and K in put_iv_bsm:
+                    avg_iv = (call_iv_bsm[K] + put_iv_bsm[K]) / 2.0
+                    valid_iv_data.append({"strike": float(K), "T": T, "iv": avg_iv})
+                elif K in call_iv_bsm:
+                    valid_iv_data.append({"strike": float(K), "T": T, "iv": call_iv_bsm[K]})
+                elif K in put_iv_bsm:
+                    valid_iv_data.append({"strike": float(K), "T": T, "iv": put_iv_bsm[K]})
+
+            if len(valid_iv_data) >= 4:
+                market_iv_df = pd.DataFrame(valid_iv_data)
+                forward = spot * math.exp((RISK_FREE_RATE - DIVIDEND_YIELD) * T)
                 try:
-                    sabr.calibrate(market_iv_df, forward)
-                    model_iv_array = sabr.model_iv(strikes, forward, T)
+                    sabr_result = model_cache['sabr'].calibrate(
+                        F=forward,
+                        strikes=market_iv_df['strike'].values,
+                        T=T,
+                        market_vols=market_iv_df['iv'].values
+                    )
+                except RuntimeError as e:
+                    logging.warning(f"SABR calibration failed: {e}")
+                    call_iv_model = call_iv_bsm.copy()
+                    put_iv_model = put_iv_bsm.copy()
+                else:
+                    model_iv_array = [
+                        model_cache['sabr'].sabr_vol(F=forward, K=K, T=T,
+                                                     alpha=model_cache['sabr'].alpha,
+                                                     rho=model_cache['sabr'].rho,
+                                                     nu=model_cache['sabr'].nu)
+                        for K in strikes
+                    ]
                     for i, K in enumerate(strikes):
-                        model_call_iv[K] = model_put_iv[K] = float(model_iv_array[i])
-                except Exception as e:
-                    logging.warning("SABR calibration failed: %s", e)
+                        iv = model_iv_array[i]
+                        if not np.isnan(iv) and 0.01 < iv < 3.0:
+                            call_iv_model[K] = put_iv_model[K] = iv
+            else:
+                call_iv_model = call_iv_bsm.copy()
+                put_iv_model = put_iv_bsm.copy()
+
         elif model_name == "Heston":
-            call_rows = df[df["option_type"]=="CE"].copy()
-            if not call_rows.empty:
-                cal_df = call_rows.rename(columns={"price":"close"}).copy()
-                cal_df["date"] = pd.Timestamp.now()
-                try:
-                    hc = HestonCalibrator()
-                    res = hc.calibrate(cal_df[["expiry","date","strike","close"]], spot)
-                    params = res.get(list(res.keys())[0]) if isinstance(res, dict) and res else (2.0,0.05,0.2,-0.5,0.04)
-                    for K in strikes:
+            heston_calibrator = model_cache['heston']
+            calibration_results = heston_calibrator.calibrate(df, spot, r=RISK_FREE_RATE, dividend=DIVIDEND_YIELD)
+            logging.debug(f"Heston calibration results for {selected_expiry}: {calibration_results}")
+            expiry_result = calibration_results.get(selected_expiry, {})
+            params = expiry_result.get('params', None)
+            if params is None:
+                logging.warning(f"Heston calibration failed for {selected_expiry}, falling back to BSM IVs")
+                call_iv_model = call_iv_bsm.copy()
+                put_iv_model = put_iv_bsm.copy()
+            else:
+                kappa, theta, sigma, rho, v0 = params
+                for K in strikes:
+                    try:
+                        price_call = heston_calibrator.heston_price(spot, K, T, kappa, theta, sigma, rho, v0, r=RISK_FREE_RATE, dividend=DIVIDEND_YIELD)
+                        price_put = heston_calibrator.heston_price(spot, K, T, kappa, theta, sigma, rho, v0, r=RISK_FREE_RATE, dividend=DIVIDEND_YIELD, option_type="put")
+                        call_iv_model[K] = black_scholes_iv(spot, K, T, price_call, RISK_FREE_RATE, DIVIDEND_YIELD, "call")
+                        put_iv_model[K] = black_scholes_iv(spot, K, T, price_put, RISK_FREE_RATE, DIVIDEND_YIELD, "put")
+                    except Exception as e:
+                        logging.debug(f"Heston IV calc failed for strike {K}: {e}")
+                        call_iv_model[K] = call_iv_bsm.get(K)
+                        put_iv_model[K] = put_iv_bsm.get(K)
+        else:
+            call_iv_model = call_iv_bsm.copy()
+            put_iv_model = put_iv_bsm.copy()
+
+        # Forward IV adjustment
+        title_suffix = ""
+        if view_mode == "forward" and forward_trigger > 0 and forward_minutes and forward_minutes > 0:
+            T_forward = max(T - (forward_minutes / (365 * 24 * 60)), MIN_T_DAYS / 365.0)
+            if T_forward < T:
+                for K in strikes:
+                    if K in call_iv_model:
                         try:
-                            price_call_model = hc.heston_price(spot, K, T, *params)
-                            price_put_model = hc.heston_price(spot, K, T, *params)
-                            model_call_iv[K] = black_scholes_iv(spot, K, T, price_call_model, r=RISK_FREE_RATE, q=DIVIDEND_YIELD, option_type="call")
-                            model_put_iv[K] = black_scholes_iv(spot, K, T, price_put_model, r=RISK_FREE_RATE, q=DIVIDEND_YIELD, option_type="put")
-                        except Exception:
+                            current_price = bs_price(spot, K, T, call_iv_model[K], RISK_FREE_RATE, DIVIDEND_YIELD, "call")
+                            forward_iv = black_scholes_iv(spot, K, T_forward, current_price, RISK_FREE_RATE, DIVIDEND_YIELD, "call")
+                            if not np.isnan(forward_iv) and 0.01 < forward_iv < 5.0:
+                                call_iv_model[K] = forward_iv
+                        except:
                             pass
-                except Exception as e:
-                    logging.warning("Heston calibration failed: %s", e)
-        elif model_name == "LocalVol":
-            iv_rows = [{"expiry": selected_expiry, "strike": K, "iv": float(np.nanmean([v for v in (call_iv_market[K], put_iv_market[K]) if not pd.isna(v)]))}
-                        for K in strikes if not (pd.isna(call_iv_market[K]) and pd.isna(put_iv_market[K]))]
-            if len(iv_rows) >= 3:
-                try:
-                    lv = LocalVolCalibrator(r=RISK_FREE_RATE, q=DIVIDEND_YIELD)
-                    df_lv = pd.DataFrame(iv_rows)
-                    lv.build_surface(df_lv, spot)
-                    model_iv_arr = lv.model_iv_for_strikes(strikes, selected_expiry, spot)
-                    for i, K in enumerate(strikes):
-                        model_call_iv[K] = model_put_iv[K] = float(model_iv_arr[i])
-                except Exception as e:
-                    logging.exception("LocalVol build error: %s", e)
+                    if K in put_iv_model:
+                        try:
+                            current_price = bs_price(spot, K, T, put_iv_model[K], RISK_FREE_RATE, DIVIDEND_YIELD, "put")
+                            forward_iv = black_scholes_iv(spot, K, T_forward, current_price, RISK_FREE_RATE, DIVIDEND_YIELD, "put")
+                            if not np.isnan(forward_iv) and 0.01 < forward_iv < 5.0:
+                                put_iv_model[K] = forward_iv
+                        except:
+                            pass
+                title_suffix = f" (Forward +{forward_minutes}min)"
 
-        # Build table for display
-        table = [{
-            "strike": int(K),
-            "call_price": None if pd.isna(call_price_map[K]) else round(call_price_map[K], 2),
-            "call_iv_market": None if pd.isna(call_iv_market[K]) else round(call_iv_market[K],4),
-            "call_iv_model": None if pd.isna(model_call_iv[K]) else round(model_call_iv[K],4),
-            "put_price": None if pd.isna(put_price_map[K]) else round(put_price_map[K],2),
-            "put_iv_market": None if pd.isna(put_iv_market[K]) else round(put_iv_market[K],4),
-            "put_iv_model": None if pd.isna(model_put_iv[K]) else round(model_put_iv[K],4),
-            "volume": int(vol_map.get(K, 0))
-        } for K in strikes]
+        # Prepare table data
+        table = []
+        for K in strikes:
+            table.append({
+                "strike": int(K),
+                "call_price": call_price_map.get(K),
+                "call_iv_bsm": call_iv_bsm.get(K),
+                "call_iv_model": call_iv_model.get(K),
+                "put_price": put_price_map.get(K),
+                "put_iv_bsm": put_iv_bsm.get(K),
+                "put_iv_model": put_iv_model.get(K),
+                "volume": vol_map.get(K, 0),
+                "price_quality": quality_map.get(K, 'none')
+            })
 
+        # Prepare figure
         fig = {
             "data": [
-                {"x": [r["strike"] for r in table], "y": [r["call_iv_model"] for r in table], "type": "scatter", "mode":"lines+markers", "name":"Call (model)", "line": {"color":"blue"}},
-                {"x": [r["strike"] for r in table], "y": [r["put_iv_model"] for r in table], "type": "scatter", "mode":"lines+markers", "name":"Put (model)", "line": {"color":"green"}},
-                {"x": [r["strike"] for r in table], "y": [r["call_iv_market"] for r in table], "type":"scatter", "mode":"markers", "name":"Call (market)", "marker":{"color":"blue","symbol":"circle-open"}},
-                {"x": [r["strike"] for r in table], "y": [r["put_iv_market"] for r in table], "type":"scatter", "mode":"markers", "name":"Put (market)", "marker":{"color":"green","symbol":"square-open"}}
+                {"x": strikes, "y": [call_iv_model.get(K) for K in strikes], "type": "scatter", "mode": "lines+markers",
+                 "name": f"Call IV ({model_name})", "line": {"color": "blue", "width": 2}},
+                {"x": strikes, "y": [put_iv_model.get(K) for K in strikes], "type": "scatter", "mode": "lines+markers",
+                 "name": f"Put IV ({model_name})", "line": {"color": "red", "width": 2}},
+                {"x": strikes, "y": [call_iv_bsm.get(K) for K in strikes], "type": "scatter", "mode": "markers",
+                 "name": "Call IV (BSM)", "marker": {"color": "lightblue", "size": 8, "symbol": "circle-open"}},
+                {"x": strikes, "y": [put_iv_bsm.get(K) for K in strikes], "type": "scatter", "mode": "markers",
+                 "name": "Put IV (BSM)", "marker": {"color": "lightcoral", "size": 8, "symbol": "square-open"}}
             ],
             "layout": {
-                "title": f"IV Smile ({model_name}) — Expiry {selected_expiry.strftime('%d-%b-%Y')} | Spot: {spot if spot else 'N/A'}",
-                "xaxis": {"title":"Strike"},
-                "yaxis": {"title":"Implied Vol"},
-                "hovermode": "closest",
+                "title": f"IV Smile - {model_name}{title_suffix} | Expiry: {selected_expiry.strftime('%d-%b-%Y')} | Spot: {spot:.2f}",
+                "xaxis": {"title": "Strike Price"},
+                "yaxis": {"title": "Implied Volatility"},
+                "hovermode": "x unified",
                 "template": "plotly_white",
-                "height": 520
+                "height": 520,
+                "showlegend": True
             }
         }
-        status = f"{len(table)} strikes | Spot: {spot if spot else 'N/A'} | DTE: {days_to_exp} days"
-        return fig, table, status
-    except Exception as e:
-        logging.exception("update_iv failed")
-        return {"data": [], "layout": {"title": "Error"}}, [], f"Error: {str(e)}"
 
-# ---------------------------
-# Run
-# ---------------------------
+        status_msg = f"Strikes: {len(strikes)} | Spot: {spot:.2f} | DTE: {days_to_exp} days"
+        if view_mode == "forward" and title_suffix:
+            status_msg += f" | Forward T: {T_forward:.4f} (from {T:.4f})"
+
+        return fig, table, status_msg
+
+    except Exception as e:
+        logging.error(f"update_iv failed: {e}", exc_info=True)
+        return {"data": [], "layout": {"title": "Error loading data"}}, [], f"Error: {str(e)}"
+
+
 if __name__ == "__main__":
-    logging.info("Starting IV dashboard on http://0.0.0.0:8051")
-    app.run(host="0.0.0.0", port=8051, debug=True)
+    logging.info("Starting IV dashboard on http://0.0.0.0:8053")
+    app.run(host="0.0.0.0", port=8053, debug=True)
